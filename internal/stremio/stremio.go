@@ -1,6 +1,7 @@
 // Package stremio is media-player's Movies & TV section: catalogs, details and
-// streams from Stremio add-ons (Cinemeta for metadata, Torrentio first and
-// Comet as a backup for Real-Debrid streams), played in Seanime's own player.
+// streams from Stremio add-ons (Cinemeta for metadata; Torrentio, Comet or the
+// user's AIOStreams config for Real-Debrid streams, another one as the
+// backup), played in Seanime's own player.
 //
 // Movies and series have no AniList entry, so each title gets a synthetic
 // negative media ID (see SyntheticID); Seanime's watch history then gives
@@ -26,7 +27,8 @@ import (
 	"time"
 )
 
-const (
+// Add-on hosts (variables so tests can point them at a local server).
+var (
 	CinemetaURL  = "https://v3-cinemeta.strem.io"
 	TorrentioURL = "https://torrentio.strem.fun"
 	CometURL     = "https://comet.elfhosted.com"
@@ -69,7 +71,7 @@ type Meta struct {
 
 // Stream is one playable source for a movie or episode.
 type Stream struct {
-	Source     string `json:"source"` // "torrentio" or "comet"
+	Source     string `json:"source"` // "torrentio", "comet" or "aiostreams"
 	Name       string `json:"name"`
 	Title      string `json:"title"`
 	Filename   string `json:"filename,omitempty"`
@@ -82,10 +84,12 @@ type Stream struct {
 	BingeGroup string `json:"bingeGroup,omitempty"`
 }
 
-// Client talks to the add-ons. RDKey returns the Real-Debrid API key ("" if none).
+// Client talks to the add-ons. RDKey returns the Real-Debrid API key ("" if
+// none); AIOBase the AIOStreams add-on URL ("" if not set up).
 type Client struct {
-	RDKey func() string
-	http  *http.Client
+	RDKey   func() string
+	AIOBase func() string
+	http    *http.Client
 
 	mu    sync.Mutex
 	cache map[string]cacheEntry
@@ -98,9 +102,10 @@ type cacheEntry struct {
 
 func NewClient(rdKey func() string) *Client {
 	return &Client{
-		RDKey: rdKey,
-		http:  &http.Client{Timeout: 25 * time.Second},
-		cache: map[string]cacheEntry{},
+		RDKey:   rdKey,
+		AIOBase: func() string { return "" },
+		http:    &http.Client{Timeout: 25 * time.Second},
+		cache:   map[string]cacheEntry{},
 	}
 }
 
@@ -140,9 +145,12 @@ func (c *Client) getJSON(ctx context.Context, u string, ttl time.Duration, out a
 	return json.Unmarshal(body, out)
 }
 
-// redact hides the API key in add-on URLs for error messages and logs.
+var redactRe = regexp.MustCompile(`realdebrid=[^/|]+|/[A-Za-z0-9+/=_-]{60,}/|/stremio/[^/]+/[^/]+`)
+
+// redact hides API keys and AIOStreams credentials in add-on URLs for error
+// messages and logs.
 func redact(u string) string {
-	return regexp.MustCompile(`realdebrid=[^/|]+|/[A-Za-z0-9+/=_-]{60,}/`).ReplaceAllString(u, "…")
+	return redactRe.ReplaceAllString(u, "…")
 }
 
 // ---- catalogs and details ----------------------------------------------
@@ -255,6 +263,19 @@ type rawStream struct {
 		BingeGroup string `json:"bingeGroup"`
 		VideoSize  int64  `json:"videoSize"`
 	} `json:"behaviorHints"`
+	// AIOStreams: "error" and "statistic" entries, and, when the instance
+	// provides it, the debrid service's cached flag.
+	StreamData *struct {
+		Type  string `json:"type"`
+		Error *struct {
+			Title       string `json:"title"`
+			Description string `json:"description"`
+		} `json:"error"`
+		Service *struct {
+			ID     string `json:"id"`
+			Cached bool   `json:"cached"`
+		} `json:"service"`
+	} `json:"streamData"`
 }
 
 var (
@@ -289,17 +310,43 @@ func normalize(source string, r rawStream) Stream {
 		}
 	}
 	s.HDR = strings.Join(tags, " ")
-	if m := sizeRe.FindStringSubmatch(text); m != nil {
+	if r.BehaviorHints.VideoSize > 0 {
+		s.SizeBytes = r.BehaviorHints.VideoSize
+		s.Size = fmt.Sprintf("%.1f GB", float64(r.BehaviorHints.VideoSize)/1e9)
+	} else if m := sizeRe.FindStringSubmatch(text); m != nil {
 		s.Size = m[1] + " " + m[2]
 		v, _ := strconv.ParseFloat(m[1], 64)
 		mult := map[string]float64{"MB": 1e6, "MiB": 1 << 20, "GB": 1e9, "GiB": 1 << 30, "TB": 1e12}[m[2]]
 		s.SizeBytes = int64(v * mult)
-	} else if r.BehaviorHints.VideoSize > 0 {
-		s.SizeBytes = r.BehaviorHints.VideoSize
-		s.Size = fmt.Sprintf("%.1f GB", float64(r.BehaviorHints.VideoSize)/1e9)
 	}
-	s.Cached = strings.Contains(r.Name, "RD+") || strings.Contains(r.Name, "⚡")
+	if r.StreamData != nil && r.StreamData.Service != nil {
+		s.Cached = r.StreamData.Service.Cached
+	} else {
+		s.Cached = cachedMark(r.Name, text)
+	}
 	return s
+}
+
+// cachedMark reads the cached mark from a stream's name: Torrentio "[RD+]" /
+// "[RD download]", Comet "[RD⚡]" / "[RD⬇️]", and AIOStreams' formatters
+// ("[RD⚡]"/"[RD⏳]", "[RD+]"/"[RD download]", "(Instant RD)", 🎫/🎟️), plus
+// AIOStreams' "⚡Ready" / "❌ Not Ready" line in the description. Only these
+// exact marks count, so a file name like "Instant.Family" can't.
+func cachedMark(name, text string) bool {
+	if strings.Contains(text, "Not Ready") {
+		return false
+	}
+	for _, m := range []string{"⏳", "download]", "🎟"} {
+		if strings.Contains(name, m) {
+			return false
+		}
+	}
+	for _, m := range []string{"+]", "⚡", "(Instant", "🎫"} {
+		if strings.Contains(name, m) {
+			return true
+		}
+	}
+	return strings.Contains(text, "⚡Ready")
 }
 
 func (c *Client) addonStreams(ctx context.Context, source, base, typ, id string) ([]Stream, error) {
@@ -310,29 +357,61 @@ func (c *Client) addonStreams(ctx context.Context, source, base, typ, id string)
 		return nil, err
 	}
 	out := make([]Stream, 0, len(r.Streams))
+	var addonErr string
 	for _, rs := range r.Streams {
-		if rs.URL == "" {
+		if rs.StreamData != nil && rs.StreamData.Type == "error" && rs.StreamData.Error != nil && addonErr == "" {
+			// Title "[❌] Torrentio" names the failing add-on inside AIOStreams.
+			who := strings.TrimSpace(strings.TrimPrefix(rs.StreamData.Error.Title, "[❌]"))
+			addonErr = rs.StreamData.Error.Description
+			if who != "" && who != "AIOStreams" {
+				addonErr = who + ": " + addonErr
+			}
+		}
+		if rs.URL == "" { // P2P-only, error and statistic entries
 			continue
 		}
 		out = append(out, normalize(source, rs))
 	}
+	// AIOStreams reports a broken config or failing add-ons as entries
+	// without a URL; with nothing playable, say what it said.
+	if len(out) == 0 && addonErr != "" {
+		return nil, errors.New(addonErr)
+	}
 	return out, nil
 }
 
-// Streams asks the primary add-on, and the other when it fails, times out
-// or has nothing cached on Real-Debrid. Cached streams come first, then by quality
-// and size.
+// SourceName is the add-on's display name.
+func SourceName(source string) string {
+	switch source {
+	case "comet":
+		return "Comet"
+	case "aiostreams":
+		return "AIOStreams"
+	}
+	return "Torrentio"
+}
+
+// Streams asks the primary add-on, and a backup when it fails, times out or
+// has nothing cached on Real-Debrid (Comet for Torrentio, Torrentio for Comet
+// and AIOStreams). Cached streams come first, then by quality and size.
 func (c *Client) Streams(ctx context.Context, typ, id, primary string) ([]Stream, error) {
 	if !validType(typ) {
 		return nil, errors.New("type must be movie or series")
 	}
-	// The chosen add-on first (Torrentio unless Comet was picked), the other as the backup.
 	first, second := "torrentio", "comet"
-	if primary == "comet" {
-		first, second = second, first
+	timeout := 15 * time.Second
+	switch primary {
+	case "comet":
+		first, second = "comet", "torrentio"
+	case "aiostreams":
+		if c.AIOBase() == "" {
+			return nil, ErrNoAIOStreams
+		}
+		// AIOStreams waits for all of its add-ons before answering.
+		first, second, timeout = "aiostreams", "torrentio", 25*time.Second
 	}
-	base := map[string]func() string{"torrentio": c.torrentioBase, "comet": c.cometBase}
-	tctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	base := map[string]func() string{"torrentio": c.torrentioBase, "comet": c.cometBase, "aiostreams": c.AIOBase}
+	tctx, cancel := context.WithTimeout(ctx, timeout)
 	streams, terr := c.addonStreams(tctx, first, base[first](), typ, id)
 	cancel()
 	anyCached := false
@@ -349,7 +428,12 @@ func (c *Client) Streams(ctx context.Context, typ, id, primary string) ([]Stream
 		if cerr == nil {
 			streams = append(streams, backup...)
 		} else if terr != nil {
-			return nil, fmt.Errorf("%s: %v; %s: %v", first, terr, second, cerr)
+			return nil, fmt.Errorf("%s: %v; %s: %v", SourceName(first), terr, SourceName(second), cerr)
+		}
+		// Nothing anywhere: the chosen add-on's error says more than an
+		// empty list (an AIOStreams config error, for one).
+		if len(streams) == 0 && terr != nil {
+			return nil, fmt.Errorf("%s: %v", SourceName(first), terr)
 		}
 	}
 	sortStreams(typ, streams)
@@ -417,10 +501,16 @@ func (c *Client) Resolve(ctx context.Context, s Stream) (finalURL, filename stri
 		return "", "", fmt.Errorf("resolving the stream: %s", resp.Status)
 	}
 	finalURL = resp.Request.URL.String()
-	// With Real-Debrid the add-ons redirect to the file on an RD download
-	// host. Anything else is a placeholder clip (Torrentio's
-	// /videos/downloading_v3.mp4 while RD re-fetches a "cached" torrent).
-	if c.RDKey() != "" && !strings.HasSuffix(resp.Request.URL.Hostname(), "real-debrid.com") {
+	// Instead of the file, the add-ons can redirect to a short clip that says
+	// what went wrong (Torrentio /videos/downloading_v3.mp4, AIOStreams
+	// /static/403.mp4, ...).
+	if err := placeholderErr(resp.Request.URL.Path); err != nil {
+		return "", "", err
+	}
+	// Torrentio and Comet with Real-Debrid redirect to an RD download host;
+	// anything else is a placeholder. AIOStreams may use another debrid
+	// service, so its hosts aren't checked.
+	if s.Source != "aiostreams" && c.RDKey() != "" && !strings.HasSuffix(resp.Request.URL.Hostname(), "real-debrid.com") {
 		return "", "", ErrNotReady
 	}
 	ct := resp.Header.Get("Content-Type")
@@ -441,6 +531,34 @@ func (c *Client) Resolve(ctx context.Context, s Stream) (finalURL, filename stri
 		}
 	}
 	return finalURL, filename, nil
+}
+
+var placeholderRe = regexp.MustCompile(`/(?:videos|static)/([A-Za-z0-9_]+)\.mp4$`)
+
+// placeholderErr turns an add-on's status clip into an error (nil for a real file).
+func placeholderErr(path string) error {
+	m := placeholderRe.FindStringSubmatch(path)
+	if m == nil {
+		return nil
+	}
+	name := strings.ToLower(m[1])
+	switch {
+	case strings.Contains(name, "downloading"):
+		return ErrNotReady
+	case strings.Contains(name, "infring"), name == "403":
+		return errors.New("the debrid service refused this torrent (it may be blocked after a copyright claim); pick another stream")
+	case strings.Contains(name, "no_matching_file"):
+		return errors.New("this torrent has no file for this episode; pick another stream")
+	case strings.Contains(name, "payment_required"), strings.Contains(name, "expired"):
+		return errors.New("the debrid subscription has run out")
+	case name == "401", strings.Contains(name, "access"):
+		return errors.New("the debrid service refused the API key")
+	case name == "429", strings.Contains(name, "limit"):
+		return errors.New("too many requests to the debrid service; try again in a minute")
+	case strings.Contains(name, "fail"):
+		return errors.New("the debrid service could not download this torrent; pick another stream")
+	}
+	return fmt.Errorf("the add-on could not get this file (%s); pick another stream", m[1])
 }
 
 // ---- IDs ---------------------------------------------------------------

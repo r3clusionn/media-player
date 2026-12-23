@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"sync"
 
 	"seanime/internal/api/anilist"
@@ -38,9 +39,12 @@ func (h *Handler) stremio() *stremio.Service {
 			}
 			return s.ApiKey
 		})
+		aio := stremio.NewAIOStore(h.App.Config.Data.AppDataDir)
+		client.AIOBase = aio.Base
 		stremioService = &stremio.Service{
 			Client:     client,
 			Library:    stremio.NewLibrary(h.App.Config.Data.AppDataDir),
+			AIO:        aio,
 			Player:     stremioPlayer{h},
 			Continuity: h.App.ContinuityManager,
 			Logger:     h.App.Logger,
@@ -88,7 +92,7 @@ func (h *Handler) HandleStremioMeta(c echo.Context) error {
 
 // HandleStremioStreams
 //
-//	@summary returns Real-Debrid streams from Torrentio or Comet (?source=), the other as a backup.
+//	@summary returns Real-Debrid streams from Torrentio, Comet or AIOStreams (?source=), another as a backup.
 //	@route /api/v1/stremio/streams/{type}/{id} [GET]
 func (h *Handler) HandleStremioStreams(c echo.Context) error {
 	streams, err := h.stremio().Client.Streams(c.Request().Context(), c.Param("type"), c.Param("id"), c.QueryParam("source"))
@@ -154,5 +158,49 @@ func (h *Handler) HandleStremioForget(c echo.Context) error {
 	id := b.MediaID
 	h.stremio().Library.Forget(id)
 	_ = h.App.ContinuityManager.DeleteWatchHistoryItem(id)
+	return h.RespondWithData(c, true)
+}
+
+// HandleStremioGetAIOStreams
+//
+//	@summary tells whether an AIOStreams link is saved (only its host, never the link).
+//	@route /api/v1/stremio/aiostreams [GET]
+func (h *Handler) HandleStremioGetAIOStreams(c echo.Context) error {
+	aio := h.stremio().AIO
+	return h.RespondWithData(c, map[string]any{
+		"configured": aio.Base() != "",
+		"host":       aio.Host(),
+		"setupUrl":   stremio.AIOStreamsSetupURL,
+	})
+}
+
+// HandleStremioSetAIOStreams
+//
+//	@summary checks and saves the AIOStreams add-on link; an empty url removes it.
+//	@route /api/v1/stremio/aiostreams [POST]
+func (h *Handler) HandleStremioSetAIOStreams(c echo.Context) error {
+	var b struct {
+		URL string `json:"url"`
+	}
+	if err := c.Bind(&b); err != nil {
+		return h.RespondWithError(c, err)
+	}
+	s := h.stremio()
+	if strings.TrimSpace(b.URL) == "" {
+		if err := s.AIO.Set(""); err != nil {
+			return h.RespondWithError(c, err)
+		}
+		return h.RespondWithData(c, true)
+	}
+	base, err := stremio.ParseAIOStreamsURL(b.URL)
+	if err != nil {
+		return h.RespondWithError(c, err)
+	}
+	if err := s.Client.CheckAIOStreams(c.Request().Context(), base); err != nil {
+		return h.RespondWithError(c, err)
+	}
+	if err := s.AIO.Set(base); err != nil {
+		return h.RespondWithError(c, err)
+	}
 	return h.RespondWithData(c, true)
 }

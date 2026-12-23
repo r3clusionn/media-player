@@ -8,12 +8,12 @@
 #   --install   copy build/dist to ~/.local/opt/media-player and link
 #               ~/.local/bin/media-player
 #
-# Needs ~/src/third_party (or THIRD_PARTY): cef/ (the CEF minimal build),
+# Needs ~/src/apps/third_party (or THIRD_PARTY): cef/ (the CEF minimal build),
 # runtime/ (Thorium's bundled libraries) and anime4k/.
 set -eu
 cd "$(dirname "$0")/.."
 ROOT=$PWD
-TP=${THIRD_PARTY:-$HOME/src/third_party}
+TP=${THIRD_PARTY:-$HOME/src/apps/third_party}
 DIST=$ROOT/build/dist
 SKIP_WEB=0 INSTALL=0
 for a in "$@"; do

@@ -1,7 +1,17 @@
 // media-player: a movie or series page in the Movies & TV section. Layout
 // follows Seanime's anime entry page: banner, poster and details, then the
-// episodes (season tabs) and a stream list from Torrentio / Comet.
-import { Stremio_Source, Stremio_Stream, Stremio_Video, useStremioMeta, useStremioPlay, useStremioStreams } from "@/api/hooks/stremio.hooks"
+// episodes (season tabs) and a stream list from Torrentio / Comet / AIOStreams.
+import {
+    Stremio_Source,
+    stremioSourceName,
+    Stremio_Stream,
+    Stremio_Video,
+    useStremioAIOStreams,
+    useStremioMeta,
+    useStremioPlay,
+    useStremioSetAIOStreams,
+    useStremioStreams,
+} from "@/api/hooks/stremio.hooks"
 import { clientIdAtom } from "@/app/websocket-provider"
 import { PageWrapper } from "@/components/shared/page-wrapper"
 import { Badge } from "@/components/ui/badge"
@@ -9,28 +19,76 @@ import { Button } from "@/components/ui/button"
 import { cn } from "@/components/ui/core/styling"
 import { Drawer } from "@/components/ui/drawer"
 import { LoadingSpinner } from "@/components/ui/loading-spinner"
+import { TextInput } from "@/components/ui/text-input"
 import { useSearchParams } from "@/lib/navigation"
 import { useAtom, useAtomValue } from "jotai"
 import { atomWithStorage } from "jotai/utils"
 import React from "react"
 import { FaStar } from "react-icons/fa"
 import { LuPlay, LuZap } from "react-icons/lu"
-import { toast } from "sonner"
 
-// The add-on asked first; the other one is the backup when it has nothing cached.
+// The add-on asked first; another one is the backup when it has nothing cached
+// (Comet for Torrentio, Torrentio for Comet and AIOStreams).
 const streamSourceAtom = atomWithStorage<Stremio_Source>("mp-stremio-source", "torrentio", undefined, { getOnInit: true })
+
+const sources: Stremio_Source[] = ["torrentio", "comet", "aiostreams"]
 
 function SourceSwitch() {
     const [source, setSource] = useAtom(streamSourceAtom)
+    const { data: aio } = useStremioAIOStreams()
+    const [editing, setEditing] = React.useState(false)
     return (
-        <div className="flex items-center gap-2">
-            <span className="text-sm text-[--muted]">Streams from</span>
-            {(["torrentio", "comet"] as const).map(s => (
-                <Button key={s} size="sm" intent={source === s ? "primary" : "gray-subtle"} onClick={() => setSource(s)}>
-                    {s === "torrentio" ? "Torrentio" : "Comet"}
+        <div className="space-y-3">
+            <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm text-[--muted]">Streams from</span>
+                {sources.map(s => (
+                    <Button key={s} size="sm" intent={source === s ? "primary" : "gray-subtle"} onClick={() => setSource(s)}>
+                        {stremioSourceName[s]}
+                    </Button>
+                ))}
+                {source === "aiostreams" && aio?.configured && !editing && (
+                    <button type="button" className="text-xs text-[--muted] underline hover:text-white" onClick={() => setEditing(true)}>
+                        {aio.host} · change
+                    </button>
+                )}
+            </div>
+            {source === "aiostreams" && aio && (!aio.configured || editing) && (
+                <AIOStreamsSetup setupUrl={aio.setupUrl} configured={aio.configured} onDone={() => setEditing(false)} />
+            )}
+        </div>
+    )
+}
+
+// Pasting the add-on link from AIOStreams' setup page ("Install" -> copy link).
+function AIOStreamsSetup(props: { setupUrl: string, configured: boolean, onDone: () => void }) {
+    const [url, setUrl] = React.useState("")
+    const save = useStremioSetAIOStreams()
+    return (
+        <div className="space-y-2 rounded-lg border border-white/10 bg-gray-950/60 p-3">
+            <p className="text-sm text-gray-300">
+                Make a config on the <a href={props.setupUrl} target="_blank" rel="noreferrer" className="underline">AIOStreams setup
+                page</a> (add your Real-Debrid key and the add-ons you want there), save it, then paste the add-on link it gives you
+                (it ends in /manifest.json).
+            </p>
+            <div className="flex gap-2">
+                <div className="flex-1">
+                    <TextInput value={url} onValueChange={setUrl} placeholder="https://…/stremio/…/manifest.json" />
+                </div>
+                <Button
+                    intent="primary"
+                    loading={save.isPending}
+                    disabled={!url.trim()}
+                    onClick={() => save.mutate({ url }, { onSuccess: () => { setUrl(""); props.onDone() } })}
+                >
+                    Save
                 </Button>
-            ))}
-            <span className="text-xs text-[--muted]">(the other is the backup)</span>
+                {props.configured && (
+                    <>
+                        <Button intent="gray-subtle" onClick={props.onDone}>Cancel</Button>
+                        <Button intent="alert-subtle" onClick={() => save.mutate({ url: "" }, { onSuccess: props.onDone })}>Remove</Button>
+                    </>
+                )}
+            </div>
         </div>
     )
 }
@@ -51,14 +109,14 @@ function StreamList(props: { type: string, videoId: string, onPlayed: () => void
     // isn't ready on Real-Debrid; a stream picked by hand plays exactly that.
     function start(stream: Stremio_Stream, fallback = false) {
         setPlaying(stream.url)
+        // Errors: the hook's own toast shows the server's message.
         play.mutate({ type, videoId, stream, fallback, clientId: clientId || undefined }, {
             onSuccess: () => onPlayed(),
-            onError: err => toast.error(err.message),
             onSettled: () => setPlaying(null),
         })
     }
 
-    if (isLoading) return <div className="space-y-4"><SourceSwitch /><LoadingSpinner title={`Asking ${source === "comet" ? "Comet" : "Torrentio"}...`} /></div>
+    if (isLoading) return <div className="space-y-4"><SourceSwitch /><LoadingSpinner title={`Asking ${stremioSourceName[source] ?? "the add-on"}...`} /></div>
     if (error) return <div className="space-y-4"><SourceSwitch /><p className="text-red-300">Could not get streams: {String(error.message || error)}</p></div>
     if (!streams?.length) return <div className="space-y-4"><SourceSwitch /><p className="text-[--muted]">No streams found for this one.</p></div>
 
@@ -93,7 +151,7 @@ function StreamList(props: { type: string, videoId: string, onPlayed: () => void
                             {s.quality && <Badge intent="gray" size="sm">{s.quality}</Badge>}
                             {s.hdr && <Badge intent="warning" size="sm">{s.hdr}</Badge>}
                             {s.size && <Badge intent="gray" size="sm">{s.size}</Badge>}
-                            <Badge intent={s.source === "torrentio" ? "info" : "indigo"} size="sm">{s.source === "torrentio" ? "Torrentio" : "Comet"}</Badge>
+                            <Badge intent={s.source === "torrentio" ? "info" : s.source === "comet" ? "indigo" : "blue"} size="sm">{stremioSourceName[s.source] ?? s.source}</Badge>
                         </div>
                         <p className="mt-2 line-clamp-2 break-all text-sm text-gray-300">{s.filename || s.title.split("\n")[0]}</p>
                     </button>

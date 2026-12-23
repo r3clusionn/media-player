@@ -63,7 +63,7 @@ export default function Page() {
             <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
                 <div className="space-y-1">
                     <h1 className="text-3xl font-bold">Movies & TV</h1>
-                    <p className="text-[--muted]">From Torrentio and Comet through Real-Debrid</p>
+                    <p className="text-[--muted]">From Torrentio, Comet or AIOStreams through Real-Debrid</p>
                 </div>
                 <div className="w-full lg:w-[28rem]">
                     <TextInput

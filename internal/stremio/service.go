@@ -24,6 +24,7 @@ type Player interface {
 type Service struct {
 	Client     *Client
 	Library    *Library
+	AIO        *AIOStore
 	Player     Player
 	Continuity *continuity.Manager
 	Logger     *zerolog.Logger

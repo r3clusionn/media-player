@@ -575,6 +575,8 @@ func InitRoutes(app *core.App, e *echo.Echo) {
 	v1.POST("/stremio/play-next", h.HandleStremioPlayNext)
 	v1.GET("/stremio/continue", h.HandleStremioContinue)
 	v1.POST("/stremio/forget", h.HandleStremioForget)
+	v1.GET("/stremio/aiostreams", h.HandleStremioGetAIOStreams)
+	v1.POST("/stremio/aiostreams", h.HandleStremioSetAIOStreams)
 	v1.POST("/debrid/stream/cancel", h.HandleDebridCancelStream)
 
 	//

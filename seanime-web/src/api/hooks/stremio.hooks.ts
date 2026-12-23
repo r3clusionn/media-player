@@ -35,7 +35,7 @@ export type Stremio_Meta = Stremio_MetaPreview & {
 }
 
 export type Stremio_Stream = {
-    source: "torrentio" | "comet"
+    source: Stremio_Source
     name: string
     title: string
     filename?: string
@@ -104,7 +104,43 @@ export function useStremioMeta(type: string | undefined, id: string | undefined)
     })
 }
 
-export type Stremio_Source = "torrentio" | "comet"
+export type Stremio_Source = "torrentio" | "comet" | "aiostreams"
+
+export const stremioSourceName: Record<Stremio_Source, string> = {
+    torrentio: "Torrentio",
+    comet: "Comet",
+    aiostreams: "AIOStreams",
+}
+
+export type Stremio_AIOStreams = {
+    configured: boolean
+    host: string
+    setupUrl: string
+}
+
+export function useStremioAIOStreams() {
+    return useServerQuery<Stremio_AIOStreams>({
+        endpoint: "/api/v1/stremio/aiostreams",
+        method: "GET",
+        queryKey: [KEY, "aiostreams"],
+        enabled: true,
+    })
+}
+
+// Saves (or, with an empty url, removes) the AIOStreams add-on link.
+export function useStremioSetAIOStreams() {
+    const qc = useQueryClient()
+    return useServerMutation<boolean, { url: string }>({
+        endpoint: "/api/v1/stremio/aiostreams",
+        method: "POST",
+        mutationKey: [KEY, "set-aiostreams"],
+        onSuccess: async (_, v) => {
+            await qc.invalidateQueries({ queryKey: [KEY, "aiostreams"] })
+            await qc.invalidateQueries({ queryKey: [KEY, "streams"] })
+            toast.success(v.url ? "AIOStreams link saved" : "AIOStreams link removed")
+        },
+    })
+}
 
 export function useStremioStreams(type: string | undefined, videoId: string | undefined, source: Stremio_Source) {
     return useServerQuery<Stremio_Stream[]>({
